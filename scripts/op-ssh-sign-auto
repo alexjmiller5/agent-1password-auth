@@ -1,0 +1,60 @@
+#!/bin/bash
+# git gpg.ssh.program router:
+#   Agent shells (or explicit SA callers) -> signing with the agent key
+#   (OP_SSH_SIGN_KEY_REF, its public half at OP_SSH_SIGN_PUBKEY),
+#   fetched through the op auth router into an ephemeral ssh-agent (private
+#   key never touches disk). Desktop auth need not export an SA token.
+#   Everywhere else, 1P desktop app installed -> its op-ssh-sign
+#   (Touch ID), unchanged.
+#   Everywhere else, headless -> plain ssh-keygen; the key comes from
+#   an ssh-agent forwarded from the owner's machine (ForwardAgent on the
+#   host blocks), so the key's owner approves on their own machine.
+set -euo pipefail
+
+# Share the same session mode as op and the CLI wrappers.
+initializer="${XDG_CONFIG_HOME:-$HOME/.config}/agent-shell/env.sh"
+if [ -r "$initializer" ]; then
+    . "$initializer"
+fi
+
+if [ -n "${AGENT_SHELL:-}${OP_SERVICE_ACCOUNT_TOKEN:-}" ]; then
+    # git uses this program for verification too (-Y find-principals /
+    # verify); only the sign path needs the key swap and agent.
+    case " $* " in
+        *" sign "*) ;;
+        *) exec ssh-keygen "$@" ;;
+    esac
+
+    PUB="${OP_SSH_SIGN_PUBKEY:?op-ssh-sign-auto: OP_SSH_SIGN_PUBKEY is not set}"
+    KEY_REF="${OP_SSH_SIGN_KEY_REF:?op-ssh-sign-auto: OP_SSH_SIGN_KEY_REF is not set}"
+
+    # git passes: -Y sign -n git -f <signingkey-file> <buffer>
+    # swap the key file for our public key + agent mode (-U)
+    args=()
+    while [ $# -gt 0 ]; do
+        if [ "$1" = "-f" ]; then
+            args+=(-f "$PUB" -U)
+            shift 2
+        else
+            args+=("$1")
+            shift
+        fi
+    done
+
+    # op: PATH first (git usually inherits it), else the nix per-user
+    # profile - where both machines install it.
+    OP="$(command -v op || echo "/etc/profiles/per-user/$USER/bin/op")"
+
+    eval "$(ssh-agent -s)" >/dev/null
+    trap 'ssh-agent -k >/dev/null 2>&1' EXIT
+    { "$OP" read "$KEY_REF"; echo; } | ssh-add - 2>/dev/null
+    ssh-keygen "${args[@]}"
+    exit $?
+fi
+
+OP_SSH_SIGN=/Applications/1Password.app/Contents/MacOS/op-ssh-sign
+if [ -x "$OP_SSH_SIGN" ]; then
+    exec "$OP_SSH_SIGN" "$@"
+fi
+# Headless machine: no desktop app - sign with the (forwarded) ssh-agent.
+exec ssh-keygen "$@"
