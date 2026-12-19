@@ -15,7 +15,7 @@ home="$stub/home"
 
 mkstub() { printf '#!/bin/sh\n%s\n' "$2" > "$stub/$1"; chmod +x "$stub/$1"; }
 mkstub op-broker 'case "$1" in
-  signin) pw=$(cat); echo "signin $2" >> "$STUB_LOG"; [ "$pw" = right ] ;;
+  signin) IFS= read -r pw; IFS= read -r key || true; echo "signin $2 ${key:-nokey}" >> "$STUB_LOG"; [ "$pw" = right ] ;;
   status) cat "$STUB_STATUS" ;;
   *) echo "broker $1" >> "$STUB_LOG" ;; esac'
 mkstub ssh 'echo ssh >> "$STUB_LOG"'
@@ -44,11 +44,14 @@ SA=1 run request "need Personal" >/dev/null
 reset locked
 echo wrong | run --stdin 24 >/dev/null 2>&1 && fail "--stdin: wrong password reported success"
 echo right | run --stdin 24 >/dev/null || fail "--stdin: right password failed"
-grep -q "^signin 24$" "$stub/log" || fail "--stdin: password not handed to the broker sign-in"
+grep -q "^signin 24 nokey$" "$stub/log" || fail "--stdin: password not handed to the broker sign-in"
+reset locked
+printf 'right\nPUBKEY\n' | run --stdin 24 >/dev/null || fail "--stdin with approver key failed"
+grep -q "^signin 24 PUBKEY$" "$stub/log" || fail "--stdin: approver key not handed to the broker sign-in"
 
 reset locked
 echo right | run 6 >/dev/null 2>&1 || fail "tty unlock failed"
-grep -q "^signin 6$" "$stub/log" || fail "tty unlock: password not handed to the broker sign-in"
+grep -q "^signin 6 nokey$" "$stub/log" || fail "tty unlock: password not handed to the broker sign-in"
 ! grep -rq right "$home" || fail "the password reached disk"
 
 echo "op-unlock: all checks passed"

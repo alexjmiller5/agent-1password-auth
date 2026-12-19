@@ -13,10 +13,11 @@ alive() { op-broker status 2>/dev/null | grep -q '^unlocked'; }
 case "${1:-}" in
   lock) op-broker lock ;;
   status) op-broker status ;;
-  --stdin) # password on stdin (a prompt on another machine), hours as $2
+  --stdin) # password on stdin (a prompt on another machine), then optionally the approver key; hours as $2
     hours="${2:-24}"
     IFS= read -r pw || true
-    printf '%s\n' "$pw" | op-broker signin "$hours" || { unset pw; exit 1; }
+    IFS= read -r approver || true  # optional: the approver key's public half (op-approve-key pubkey)
+    printf '%s\n%s\n' "$pw" "${approver:-}" | op-broker signin "$hours" || { unset pw; exit 1; }
     unset pw
     echo "unlocked for ${hours}h"
     ;;

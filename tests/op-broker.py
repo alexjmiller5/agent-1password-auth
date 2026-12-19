@@ -3,6 +3,7 @@
 for an explicit approval, the unlocked session lives only in the broker, and
 the window ends (with a logged reason) at its deadline or when the session dies."""
 
+import base64
 import json
 import os
 import importlib.util
@@ -173,6 +174,50 @@ class BrokerTests(unittest.TestCase):
         self.assertNotIn("item delete", self.calls())
         self.assertEqual(self.cli("approve", "--deny", rid).returncode, 0, "denying needs no proof")
         self.assertEqual(self.pending_ids(), [])
+
+    def keyed_unlock(self):
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        key = ec.generate_private_key(ec.SECP256R1())
+        pub = key.public_key().public_bytes(serialization.Encoding.X962,
+                                            serialization.PublicFormat.UncompressedPoint)
+        r = self.cli("signin", "1", stdin="right\n" + base64.b64encode(pub).decode() + "\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return key
+
+    def sign(self, key, pairs):
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ec
+        message = ("op-broker approve\n" + "".join(f"{i} {s}\n" for i, s in pairs)).encode()
+        return base64.b64encode(key.sign(message, ec.ECDSA(hashes.SHA256()))).decode()
+
+    def test_the_registered_approver_key_approves_exactly_what_it_signed(self):
+        key = self.keyed_unlock()
+        self.cli("call", "--", "item", "delete", "x")
+        [p] = json.loads(self.cli("list", "--json").stdout)
+        notified = (self.root / "notified").read_text().splitlines()
+        self.assertEqual(notified[:2], [p["id"], p["summary"]], "the popup shows what gets signed")
+        lie = self.sign(key, [(p["id"], "op item get harmless")])  # a doctored popup
+        self.assertNotEqual(self.cli("approve", "--signed", p["id"], stdin=lie).returncode, 0)
+        from cryptography.hazmat.primitives.asymmetric import ec
+        stranger = self.sign(ec.generate_private_key(ec.SECP256R1()), [(p["id"], p["summary"])])
+        self.assertNotEqual(self.cli("approve", "--signed", p["id"], stdin=stranger).returncode, 0)
+        self.assertNotIn("item delete", self.calls())
+        r = self.cli("approve", "--signed", p["id"], stdin=self.sign(key, [(p["id"], p["summary"])]))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.cli("wait", p["id"]).returncode, 0)
+        self.assertIn("item delete x", self.calls())
+
+    def test_signatures_need_a_key_registered_at_signin(self):
+        from cryptography.hazmat.primitives.asymmetric import ec
+        self.unlock()  # password-only window, as from a phone
+        self.cli("call", "--", "item", "delete", "x")
+        [p] = json.loads(self.cli("list", "--json").stdout)
+        sig = self.sign(ec.generate_private_key(ec.SECP256R1()), [(p["id"], p["summary"])])
+        r = self.cli("approve", "--signed", p["id"], stdin=sig)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("signature", r.stderr)
+        self.assertEqual(self.cli("approve", "--yes", p["id"], stdin="right\n").returncode, 0)
 
     def test_repeated_wrong_approval_passwords_close_the_window(self):
         self.unlock()

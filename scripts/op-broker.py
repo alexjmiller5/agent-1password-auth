@@ -3,14 +3,17 @@
 
 Reads run at once. Every other command, `op run` included, waits until the
 owner approves it (`op-approve`, or the popup fed by OP_BROKER_NOTIFY).
-Approving takes the account password again: agents share this user and its
-socket, so only that secret, which they never see, separates an approval from
-an agent approving its own request.
+Approving takes a proof agents cannot produce, since they share this user and
+its socket: the account password again, or a signature by the approver key
+registered with the window's sign-in (op-approve-key: a Secure Enclave key
+that signs only after Touch ID). The signature covers each request's id and
+summary, so it approves exactly what the owner was shown.
 The session token never touches disk, and op runs against a private config
 directory so its daemon is not shared with (and restarted by) other op clients.
 
   op-broker serve                      launchd job
-  op-broker signin HOURS < password    op-unlock: sign in here, inside the broker's own
+  op-broker signin HOURS < password [newline approver public key]
+                                       op-unlock: sign in here, inside the broker's own
                                        process tree, so op's session daemon outlives the
                                        ssh session that typed the password
   op-broker status | lock
@@ -20,6 +23,7 @@ directory so its daemon is not shared with (and restarted by) other op clients.
   op-broker approve [--yes ID.. | --deny ID..]   no IDs: Enter approves every listed request;
                                        approving reads the password from the terminal,
                                        or from the next stdin line when stdin is a pipe
+  op-broker approve --signed ID..      the approver key's signature of approval_message() on stdin
 """
 
 import base64
@@ -86,6 +90,7 @@ class Broker:
         self.requests = {}
         self.proof = None  # (salt, scrypt of the account password), set by signin
         self.wrong = 0
+        self.approver = None  # public key registered by signin, if any
 
     @staticmethod
     def digest(password, salt):
@@ -96,6 +101,19 @@ class Broker:
             return False
         salt, digest = self.proof
         return hmac.compare_digest(self.digest(password, salt), digest)
+
+    def signed(self, ids, signature):
+        if not self.approver or not isinstance(signature, str):
+            return False
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ec
+        message = approval_message([(rid, self.requests[rid]["summary"]) for rid in ids if rid in self.requests])
+        try:
+            self.approver.verify(unb64(signature), message, ec.ECDSA(hashes.SHA256()))
+            return True
+        except (InvalidSignature, ValueError):
+            return False
 
     def op_env(self, token=None):
         env = {k: v for k, v in ENV.items()
@@ -125,7 +143,7 @@ class Broker:
     def end(self, why):
         with self.lock:
             token, self.token = self.token, None
-            self.proof, self.wrong = None, 0
+            self.proof, self.wrong, self.approver = None, 0, None
         if not token:
             return
         log(f"window ended: {why}")
@@ -179,7 +197,13 @@ class Broker:
         log(f"window opened for {hours:g}h")
         return {"ok": True}
 
-    def signin(self, password, hours):
+    def signin(self, password, hours, approver=None):
+        if approver:
+            from cryptography.hazmat.primitives.asymmetric import ec
+            try:
+                approver = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), unb64(approver))
+            except ValueError:
+                return {"error": "sign-in refused: the approver key is not a P-256 public key"}
         user_config = Path(ENV["HOME"]) / ".config/op/config"
         OP_CONFIG.mkdir(parents=True, exist_ok=True, mode=0o700)
         if not (OP_CONFIG / "config").exists() and user_config.exists():
@@ -204,6 +228,7 @@ class Broker:
                            capture_output=True, check=False)
         salt = os.urandom(16)
         self.proof, self.wrong = (salt, self.digest(password, salt)), 0
+        self.approver = approver or None
         return self.load(token, hours)
 
     def purge(self):
@@ -219,7 +244,7 @@ class Broker:
         with self.lock:
             self.purge()
         if kind == "signin":
-            return self.signin(req["password"], float(req["hours"]))
+            return self.signin(req["password"], float(req["hours"]), req.get("approver"))
         locked = self.expired()
         if kind == "status":
             return {"unlocked": not locked, "until": None if locked else self.deadline}
@@ -238,6 +263,7 @@ class Broker:
             summary = display(args) if req.get("run") is None else (
                 "op run " + " ".join(req["run"]["command"]) + "  [secrets: " +
                 ", ".join(f"{k}={v}" for k, v in sorted(req["run"]["refs"].items())) + "]")
+            summary = summary.replace("\n", "\\n")  # one line each, as the approver is shown them
             with self.lock:
                 self.requests[rid] = {"id": rid, "state": "pending", "created": time.time(),
                                       "summary": summary, "req": req, "cwd": req.get("cwd")}
@@ -250,13 +276,17 @@ class Broker:
         if kind == "decide":
             if req["approve"] and locked:
                 return {"error": "locked: run op-unlock first, then approve again"}
-            if req["approve"] and not self.proven(req.get("password")):
+            if req["approve"] and not (self.proven(req.get("password"))
+                                       or self.signed(req["ids"], req.get("signature"))):
                 self.wrong += 1
-                log(f"approval refused: wrong password ({self.wrong}/{PROOF_TRIES})")
+                what = "signature" if "signature" in req else "password"
+                log(f"approval refused: wrong {what} ({self.wrong}/{PROOF_TRIES})")
                 if self.wrong >= PROOF_TRIES:
                     self.generation += 1
-                    self.end("too many wrong approval passwords")
-                return {"error": "approval refused: wrong account password"}
+                    self.end("too many wrong approval proofs")
+                return {"error": ("approval refused: bad approver signature (no key registered, or the "
+                                  "requests changed)") if what == "signature"
+                        else "approval refused: wrong account password"}
             for rid in req["ids"]:
                 r = self.requests.get(rid)
                 if not r or r["state"] != "pending":
@@ -303,6 +333,11 @@ class Broker:
         with self.lock:
             r["state"], r["result"] = "done", result
             self.lock.notify_all()
+
+
+def approval_message(pairs):
+    """What the approver key signs: the request ids with the summaries the owner was shown."""
+    return ("op-broker approve\n" + "".join(f"{rid} {summary}\n" for rid, summary in pairs)).encode()
 
 
 def b64(data):
@@ -433,7 +468,9 @@ def main(argv):
         password = sys.stdin.readline().rstrip("\n")
         if not password:
             raise SystemExit("op-broker: no password on stdin")
-        r = ask({"op": "signin", "password": password, "hours": rest[0] if rest else "24"})
+        approver = sys.stdin.readline().strip()
+        r = ask({"op": "signin", "password": password, "hours": rest[0] if rest else "24",
+                 "approver": approver or None})
         del password
         if "error" in r:
             print(f"op-broker: {r['error']}", file=sys.stderr)
@@ -473,6 +510,13 @@ def main(argv):
                 print("nothing waiting")
         return 0
     if cmd == "approve":
+        if rest[:1] == ["--signed"]:
+            r = ask({"op": "decide", "ids": rest[1:], "approve": True, "signature": sys.stdin.read().strip()})
+            if "error" in r:
+                print(f"op-broker: {r['error']}", file=sys.stderr)
+                return 1
+            print("approved " + " ".join(rest[1:]))
+            return 0
         if rest[:1] in (["--yes"], ["--deny"]):
             ids, approve = rest[1:], rest[0] == "--yes"
         else:

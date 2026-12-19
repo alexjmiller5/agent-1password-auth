@@ -14,6 +14,7 @@
     {
       packages = eachSystem (system: {
         default = nixpkgs.legacyPackages.${system}.callPackage ./package.nix { };
+        op-approve-key = nixpkgs.legacyPackages.${system}.callPackage ./op-approve-key.nix { };
       });
       homeManagerModules = {
         default = import ./home-manager.nix;
@@ -23,6 +24,7 @@
         op-unlock = import ./modules/op-unlock.nix;
         op-connect = import ./modules/op-connect.nix;
         op-ssh-sign = import ./modules/op-ssh-sign.nix;
+        op-approve-key = import ./modules/op-approve-key.nix;
       };
       checks = eachSystem (
         system:
@@ -34,7 +36,7 @@
             pkgs.runCommand "agent-1password-auth-tests"
               {
                 nativeBuildInputs = [
-                  pkgs.python3
+                  (pkgs.python3.withPackages (ps: [ ps.cryptography ]))
                   pkgs.bash
                   pkgs.expect
                   pkgs.git

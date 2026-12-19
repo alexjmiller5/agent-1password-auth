@@ -1,7 +1,8 @@
 # op-broker: the headless replacement for desktop-app user auth. It holds the
 # unlocked session (from op-unlock) in memory only, runs reads at once and
 # holds every other op command, `op run` included, until the owner approves
-# it with op-approve and the account password. Body in scripts/op-broker.py,
+# it with op-approve and the account password, or with a Touch ID signature
+# from the approver key (modules/op-approve-key.nix) registered at sign-in. Body in scripts/op-broker.py,
 # test tests/op-broker.py.
 {
   config,
@@ -20,7 +21,7 @@ let
     ${lib.optionalString (cfg.notifyCommand != null) ''
       export OP_BROKER_NOTIFY="''${OP_BROKER_NOTIFY:-${cfg.notifyCommand}}"
     ''}
-    exec ${pkgs.python3}/bin/python3 ${config.opAuth.scripts}/libexec/agent-1password-auth/op-broker.py "$@"
+    exec ${pkgs.python3.withPackages (ps: [ ps.cryptography ])}/bin/python3 ${config.opAuth.scripts}/libexec/agent-1password-auth/op-broker.py "$@"
   '';
   approve = pkgs.writeShellScriptBin "op-approve" ''exec ${broker}/bin/op-broker approve "$@"'';
 in
