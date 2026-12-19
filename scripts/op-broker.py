@@ -135,7 +135,9 @@ class Broker:
         try:
             r = subprocess.run([ENV.get("OP_BROKER_OP", "op"), *args], env=self.op_env(),
                                cwd=cwd if cwd and os.path.isdir(cwd) else None,
-                               input=stdin or b"", capture_output=True, timeout=300)
+                               # no input: /dev/null, since op parses any piped stdin as a JSON template
+                               input=stdin or None, stdin=None if stdin else subprocess.DEVNULL,
+                               capture_output=True, timeout=300)
             return {"code": r.returncode, "stdout": b64(r.stdout), "stderr": b64(r.stderr)}
         except (OSError, subprocess.TimeoutExpired) as error:
             return {"code": 1, "stdout": "", "stderr": b64(f"op-broker: {error}\n".encode())}

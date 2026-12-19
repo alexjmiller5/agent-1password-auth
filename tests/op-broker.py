@@ -37,7 +37,12 @@ if os.environ.get("OP_SERVICE_ACCOUNT_TOKEN") or os.environ.get("OP_CONNECT_HOST
 if sys.argv[1:2] == ["read"]:
     print("secret-for-" + sys.argv[-1].split("/")[-1], end="")
 elif sys.argv[1:3] == ["item", "create"]:
-    print("created in " + os.getcwd() + " stdin=" + sys.stdin.read())
+    import stat
+    data = sys.stdin.read() if not stat.S_ISCHR(os.fstat(0).st_mode) else ""
+    if not stat.S_ISCHR(os.fstat(0).st_mode) and not data:  # real op parses any piped stdin as a template
+        print("[ERROR] invalid JSON in piped input", file=sys.stderr)
+        sys.exit(1)
+    print("created in " + os.getcwd() + " stdin=" + data)
 else:
     print("ok " + " ".join(sys.argv[1:]))
 """
@@ -126,6 +131,15 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout.strip(), f"created in {work.resolve()} stdin=tmpl")
         self.assertEqual(self.calls().count("item create"), 1)
+
+    def test_a_write_without_piped_input_gets_no_empty_pipe(self):
+        self.unlock()
+        self.cli("call", "--", "item", "create", "--vault", "v")
+        [rid] = self.pending_ids()
+        self.cli("approve", "--yes", rid, stdin="right\n")
+        r = self.cli("wait", rid)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("stdin=", r.stdout)
 
     def test_interactive_enter_approves_the_whole_listed_batch(self):
         self.unlock()
