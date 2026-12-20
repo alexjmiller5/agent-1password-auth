@@ -12,6 +12,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - run: brew install expect
+      - run: brew install expect && python3 -m pip install cryptography
       - run: for t in tests/*.py; do python3 -B "$t" || exit 1; done
       - run: for t in tests/*.sh; do bash "$t" || exit 1; done
