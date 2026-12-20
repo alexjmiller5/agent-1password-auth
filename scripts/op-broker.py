@@ -6,8 +6,10 @@ owner approves it (`op-approve`, or the popup fed by OP_BROKER_NOTIFY).
 Approving takes a proof agents cannot produce, since they share this user and
 its socket: the account password again, or a signature by the approver key
 registered with the window's sign-in (op-approve-key: a Secure Enclave key
-that signs only after Touch ID). The signature covers each request's id and
-summary, so it approves exactly what the owner was shown.
+that signs only after Touch ID), or the key pinned in OP_BROKER_APPROVER,
+which overrides it. The signature covers each request's id, a fresh nonce, a
+hash of the exact request and its summary, so it approves exactly what the
+owner was shown, once. The popup fetches that text with `approve --show`.
 The session token never touches disk, and op runs against a private config
 directory so its daemon is not shared with (and restarted by) other op clients.
 
@@ -23,7 +25,8 @@ directory so its daemon is not shared with (and restarted by) other op clients.
   op-broker approve [--yes ID.. | --deny ID..]   no IDs: Enter approves every listed request;
                                        approving reads the password from the terminal,
                                        or from the next stdin line when stdin is a pipe
-  op-broker approve --signed ID..      the approver key's signature of approval_message() on stdin
+  op-broker approve --show ID..        print the message the approver key signs for these requests
+  op-broker approve --signed ID..      the approver key's signature of that message on stdin
 """
 
 import base64
@@ -33,6 +36,7 @@ import getpass
 import json
 import os
 import re
+import secrets
 import select
 import shutil
 import socket
@@ -108,12 +112,18 @@ class Broker:
         from cryptography.exceptions import InvalidSignature
         from cryptography.hazmat.primitives import hashes
         from cryptography.hazmat.primitives.asymmetric import ec
-        message = approval_message([(rid, self.requests[rid]["summary"]) for rid in ids if rid in self.requests])
+        message = self.message(ids)
         try:
             self.approver.verify(unb64(signature), message, ec.ECDSA(hashes.SHA256()))
             return True
         except (InvalidSignature, ValueError):
             return False
+
+    def message(self, ids):
+        """What the approver key signs: one line per pending request the owner is shown."""
+        lines = [f"{r['id']} {r['nonce']} {r['hash']} {r['summary']}\n" for r in
+                 (self.requests.get(rid) for rid in ids) if r and r["state"] == "pending"]
+        return ("op-broker approve\n" + "".join(lines)).encode()
 
     def op_env(self, token=None):
         env = {k: v for k, v in ENV.items()
@@ -200,6 +210,7 @@ class Broker:
         return {"ok": True}
 
     def signin(self, password, hours, approver=None):
+        approver = ENV.get("OP_BROKER_APPROVER") or approver  # a pinned key beats one sent over ssh
         if approver:
             from cryptography.hazmat.primitives.asymmetric import ec
             try:
@@ -261,13 +272,17 @@ class Broker:
             args = req["args"]
             if req.get("run") is None and is_read(args):
                 return {"result": self.op(args, req.get("cwd"), unb64(req.get("stdin") or ""))}
-            rid = uuid.uuid4().hex[:6]
             summary = display(args) if req.get("run") is None else (
                 "op run " + " ".join(req["run"]["command"]) + "  [secrets: " +
                 ", ".join(f"{k}={v}" for k, v in sorted(req["run"]["refs"].items())) + "]")
             summary = summary.replace("\n", "\\n")  # one line each, as the approver is shown them
+            digest = hashlib.sha256(json.dumps(req, sort_keys=True).encode()).hexdigest()
             with self.lock:
+                rid = uuid.uuid4().hex[:6]
+                while rid in self.requests:
+                    rid = uuid.uuid4().hex[:6]
                 self.requests[rid] = {"id": rid, "state": "pending", "created": time.time(),
+                                      "nonce": secrets.token_hex(16), "hash": digest,
                                       "summary": summary, "req": req, "cwd": req.get("cwd")}
             log(f"request {rid} waiting: {summary}")
             return {"pending": rid, "summary": summary}
@@ -275,6 +290,8 @@ class Broker:
             return {"pending": [{"id": r["id"], "summary": r["summary"], "cwd": r["cwd"],
                                  "created": r["created"]}
                                 for r in self.requests.values() if r["state"] == "pending"]}
+        if kind == "show":
+            return {"message": self.message(req["ids"]).decode()}
         if kind == "decide":
             if req["approve"] and locked:
                 return {"error": "locked: run op-unlock first, then approve again"}
@@ -335,11 +352,6 @@ class Broker:
         with self.lock:
             r["state"], r["result"] = "done", result
             self.lock.notify_all()
-
-
-def approval_message(pairs):
-    """What the approver key signs: the request ids with the summaries the owner was shown."""
-    return ("op-broker approve\n" + "".join(f"{rid} {summary}\n" for rid, summary in pairs)).encode()
 
 
 def b64(data):
@@ -512,6 +524,13 @@ def main(argv):
                 print("nothing waiting")
         return 0
     if cmd == "approve":
+        if rest[:1] == ["--show"]:
+            r = ask({"op": "show", "ids": rest[1:]})
+            if "error" in r:
+                print("op-broker: " + r["error"], file=sys.stderr)
+                return 1
+            print(r["message"], end="")
+            return 0
         if rest[:1] == ["--signed"]:
             r = ask({"op": "decide", "ids": rest[1:], "approve": True, "signature": sys.stdin.read().strip()})
             if "error" in r:

@@ -9,7 +9,7 @@ other vault goes through the owner, and nothing writes a session to disk.
 | `op-auth` | `op` (routes agent shells to the operator service account, other vaults to user auth, fails over to user auth on a quota error), `op-personal`, `op-auth`, and `opAuth.envWrappers` for CLIs that read their credentials with op at call time |
 | `agent-env` | the shell initializer that marks agent shells (`AGENT_SHELL`) and arms the operator token |
 | `op-broker` | a launchd job that holds an unlocked user session in memory; reads run at once, writes and `op run` wait for approval: a Touch ID signature from `op-approve-key`, or `op-approve` with the account password |
-| `op-approve-key` | on the approving Mac: a Secure Enclave key that signs an approval only after Touch ID; its public key goes along with each `op-unlock --stdin` sign-in |
+| `op-approve-key` | on the approving Mac: a Secure Enclave key that signs an approval only after Touch ID; its public key goes along with each `op-unlock --stdin` sign-in, or `programs.op-broker.approvalPublicKey` pins it on the broker |
 | `op-unlock` | the owner's command to open, check and close that window, and the agents' `op-unlock request` |
 | `op-connect` | official local 1Password Connect containers on colima, for operator-vault reads that spend no service-account quota |
 | `op-ssh-sign` | git SSH signing with the agent key in agent shells, the 1Password app elsewhere |

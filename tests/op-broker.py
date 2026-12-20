@@ -189,45 +189,84 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual(self.cli("approve", "--deny", rid).returncode, 0, "denying needs no proof")
         self.assertEqual(self.pending_ids(), [])
 
-    def keyed_unlock(self):
+    @staticmethod
+    def keypair():
         from cryptography.hazmat.primitives import serialization
         from cryptography.hazmat.primitives.asymmetric import ec
         key = ec.generate_private_key(ec.SECP256R1())
         pub = key.public_key().public_bytes(serialization.Encoding.X962,
                                             serialization.PublicFormat.UncompressedPoint)
-        r = self.cli("signin", "1", stdin="right\n" + base64.b64encode(pub).decode() + "\n")
+        return key, base64.b64encode(pub).decode()
+
+    def keyed_unlock(self, extra=None):
+        key, pub = self.keypair()
+        r = self.cli("signin", "1", stdin="right\n" + pub + "\n", extra=extra)
         self.assertEqual(r.returncode, 0, r.stderr)
         return key
 
-    def sign(self, key, pairs):
+    def sign(self, key, message):
         from cryptography.hazmat.primitives import hashes
         from cryptography.hazmat.primitives.asymmetric import ec
-        message = ("op-broker approve\n" + "".join(f"{i} {s}\n" for i, s in pairs)).encode()
-        return base64.b64encode(key.sign(message, ec.ECDSA(hashes.SHA256()))).decode()
+        return base64.b64encode(key.sign(message.encode(), ec.ECDSA(hashes.SHA256()))).decode()
+
+    def show(self, *ids):
+        r = self.cli("approve", "--show", *ids)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
 
     def test_the_registered_approver_key_approves_exactly_what_it_signed(self):
         key = self.keyed_unlock()
         self.cli("call", "--", "item", "delete", "x")
         [p] = json.loads(self.cli("list", "--json").stdout)
-        notified = (self.root / "notified").read_text().splitlines()
-        self.assertEqual(notified[:2], [p["id"], p["summary"]], "the popup shows what gets signed")
-        lie = self.sign(key, [(p["id"], "op item get harmless")])  # a doctored popup
+        message = self.show(p["id"])
+        self.assertTrue(message.startswith("op-broker approve\n" + p["id"] + " "), message)
+        self.assertTrue(message.endswith(" " + p["summary"] + "\n"), "the popup shows what gets signed")
+        lie = self.sign(key, message.replace(p["summary"], "op item get harmless"))  # a doctored popup
         self.assertNotEqual(self.cli("approve", "--signed", p["id"], stdin=lie).returncode, 0)
         from cryptography.hazmat.primitives.asymmetric import ec
-        stranger = self.sign(ec.generate_private_key(ec.SECP256R1()), [(p["id"], p["summary"])])
+        stranger = self.sign(ec.generate_private_key(ec.SECP256R1()), message)
         self.assertNotEqual(self.cli("approve", "--signed", p["id"], stdin=stranger).returncode, 0)
         self.assertNotIn("item delete", self.calls())
-        r = self.cli("approve", "--signed", p["id"], stdin=self.sign(key, [(p["id"], p["summary"])]))
+        r = self.cli("approve", "--signed", p["id"], stdin=self.sign(key, message))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.cli("wait", p["id"]).returncode, 0)
         self.assertIn("item delete x", self.calls())
+
+    def test_each_signed_line_binds_a_fresh_nonce_and_the_exact_request(self):
+        key = self.keyed_unlock()
+        self.cli("call", "--", "item", "delete", "x")
+        self.cli("call", "--", "item", "delete", "x")
+        self.cli("call", "--", "item", "delete", "x", cwd="/")
+        a, b, c = self.pending_ids()
+        la, lb, lc = (self.show(i).splitlines()[1].split(" ", 3) for i in (a, b, c))
+        self.assertNotEqual(la[1], lb[1], "same command, same nonce: a signature could replay")
+        self.assertEqual(la[2], lb[2], "the request hash covers the request, not the nonce")
+        self.assertNotEqual(la[2], lc[2], "the request hash must cover the cwd")
+        self.assertEqual(la[3], lc[3])
+        # a signature over one request never approves another with the same summary
+        sig = self.sign(key, self.show(a).replace(a, b).replace(la[1], lb[1]).replace(la[2], lc[2]))
+        self.assertNotEqual(self.cli("approve", "--signed", c, stdin=sig).returncode, 0)
+        self.assertEqual(self.cli("approve", "--signed", a, b, stdin=self.sign(key, self.show(a, b))).returncode, 0)
+
+    def test_a_pinned_approver_key_overrides_the_one_sent_at_signin(self):
+        pinned, pub = self.keypair()
+        self.server.kill(); self.server.wait()
+        self.env["OP_BROKER_APPROVER"] = pub
+        self.server = subprocess.Popen([sys.executable, BROKER, "serve"], env=self.env)
+        time.sleep(0.5)
+        planted = self.keyed_unlock()  # a non-biometric key planted on the approving Mac
+        self.cli("call", "--", "item", "delete", "x")
+        [rid] = self.pending_ids()
+        self.assertNotEqual(self.cli("approve", "--signed", rid, stdin=self.sign(planted, self.show(rid))).returncode, 0)
+        r = self.cli("approve", "--signed", rid, stdin=self.sign(pinned, self.show(rid)))
+        self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_signatures_need_a_key_registered_at_signin(self):
         from cryptography.hazmat.primitives.asymmetric import ec
         self.unlock()  # password-only window, as from a phone
         self.cli("call", "--", "item", "delete", "x")
         [p] = json.loads(self.cli("list", "--json").stdout)
-        sig = self.sign(ec.generate_private_key(ec.SECP256R1()), [(p["id"], p["summary"])])
+        sig = self.sign(ec.generate_private_key(ec.SECP256R1()), self.show(p["id"]))
         r = self.cli("approve", "--signed", p["id"], stdin=sig)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("signature", r.stderr)
