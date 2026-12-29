@@ -9,6 +9,9 @@
 }:
 let
   cfg = config.opConnect;
+  # The VM runs on Apple's vz driver. krunkit is colima's optional second driver
+  # and drags in a source-built graphics stack that can break the host's build.
+  colima = pkgs.colima.override { krunkit = null; };
   json = pkgs.formats.json { };
   credentials = "${cfg.stateDirectory}/1password-credentials.json";
   container = image: {
@@ -108,7 +111,7 @@ in
     };
     colima = lib.mkOption {
       type = lib.types.str;
-      default = "${pkgs.colima}/bin/colima";
+      default = "${colima}/bin/colima";
       description = "colima CLI; the login service starts its VM before Compose.";
     };
     docker = lib.mkOption {
@@ -151,7 +154,7 @@ in
     ];
     xdg.configFile."1password-connect/compose.json".source = compose;
     home.packages = [
-      pkgs.colima
+      colima
       pkgs.docker-client
       pkgs.docker-compose
       config.opAuth.package
@@ -173,7 +176,7 @@ in
           "serve"
         ];
         EnvironmentVariables = {
-          PATH = "${pkgs.colima}/bin:${pkgs.docker-client}/bin:${pkgs.docker-compose}/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+          PATH = "${colima}/bin:${pkgs.docker-client}/bin:${pkgs.docker-compose}/bin:/usr/bin:/bin:/usr/sbin:/sbin";
           DOCKER_HOST = cfg.dockerHost;
           DOCKER_CONFIG = cfg.dockerConfig;
         };
