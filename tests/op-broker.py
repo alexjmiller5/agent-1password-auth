@@ -43,6 +43,14 @@ elif sys.argv[1:3] == ["item", "create"]:
         print("[ERROR] invalid JSON in piped input", file=sys.stderr)
         sys.exit(1)
     print("created in " + os.getcwd() + " stdin=" + data)
+elif sys.argv[1:3] == ["item", "edit"]:
+    import time
+    with open(state / "order", "a") as f:
+        f.write("begin\n")
+    time.sleep(0.4)
+    with open(state / "order", "a") as f:
+        f.write("end\n")
+    print("ok")
 else:
     print("ok " + " ".join(sys.argv[1:]))
 """
@@ -132,6 +140,30 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual(done.stdout.strip(), f"created in {work.resolve()} stdin=tmpl")
         self.assertEqual(self.calls().count("item create"), 1)
 
+    def test_writes_approved_together_run_one_at_a_time(self):
+        # Two edits in one vault at the same moment make 1Password refuse one with a conflict.
+        self.unlock()
+        self.cli("call", "--", "item", "edit", "a", "--title", "x")
+        self.cli("call", "--", "item", "edit", "b", "--title", "y")
+        ids = self.pending_ids()
+        self.assertEqual(self.cli("approve", "--yes", *ids, stdin="right\n").returncode, 0)
+        for rid in ids:
+            self.assertEqual(self.cli("wait", rid).returncode, 0)
+        self.assertEqual((self.root / "order").read_text().split(), ["begin", "end", "begin", "end"])
+
+    def test_a_failed_notice_is_sent_again(self):
+        self.unlock()
+        hook = (f"if [ -e {self.root}/tried ]; then cat > {self.root}/notified; "
+                f"else touch {self.root}/tried; exit 1; fi")
+        self.cli("call", "--", "item", "delete", "a", extra={"OP_BROKER_NOTIFY": hook})
+        [rid] = self.pending_ids()
+        self.assertIn(rid, (self.root / "notified").read_text())
+
+    def test_a_notice_that_never_arrives_is_reported(self):
+        self.unlock()
+        r = self.cli("call", "--", "item", "delete", "a", extra={"OP_BROKER_NOTIFY": "exit 1"})
+        self.assertIn("could not be told", r.stderr)
+
     def test_a_write_without_piped_input_gets_no_empty_pipe(self):
         self.unlock()
         self.cli("call", "--", "item", "create", "--vault", "v")
@@ -145,10 +177,13 @@ class BrokerTests(unittest.TestCase):
         self.unlock()
         self.cli("call", "--", "item", "delete", "a")
         self.cli("call", "--", "vault", "create", "b")
-        self.assertEqual(len(self.pending_ids()), 2)
+        ids = self.pending_ids()
+        self.assertEqual(len(ids), 2)
         r = self.cli("approve", stdin="\nright\n")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.pending_ids(), [])
+        for rid in ids:
+            self.cli("wait", rid)
         self.assertIn("item delete a", self.calls())
         self.assertIn("vault create b", self.calls())
 

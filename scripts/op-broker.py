@@ -306,6 +306,7 @@ class Broker:
                 return {"error": ("approval refused: bad approver signature (no key registered, or the "
                                   "requests changed)") if what == "signature"
                         else "approval refused: wrong account password"}
+            approved = []
             for rid in req["ids"]:
                 r = self.requests.get(rid)
                 if not r or r["state"] != "pending":
@@ -314,7 +315,9 @@ class Broker:
                 r["decided"] = time.time()
                 log(f"request {rid} {'approved' if req['approve'] else 'denied'}: {r['summary']}")
                 if req["approve"]:
-                    threading.Thread(target=self.execute, args=(r,), daemon=True).start()
+                    approved.append(r)
+            # One at a time: 1Password refuses concurrent edits in a vault with a conflict.
+            threading.Thread(target=lambda: [self.execute(r) for r in approved], daemon=True).start()
             with self.lock:
                 self.lock.notify_all()
             return {"ok": True}
@@ -457,10 +460,15 @@ def notify(reply):
         return
     pending = ask({"op": "list"})["pending"]
     text = " ".join(p["id"] for p in pending) + "\n" + "\n".join(p["summary"] for p in pending) + "\n"
-    try:
-        subprocess.run(hook, shell=True, input=text.encode(), timeout=15, capture_output=True)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+    for _ in range(3):  # a busy or sleeping approver machine often misses the first try
+        try:
+            if subprocess.run(hook, shell=True, input=text.encode(), timeout=30,
+                              capture_output=True).returncode == 0:
+                return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    print(f"op-broker: {OWNER} could not be told about this request; it stays pending. "
+          "Ask them to run op-approve.", file=sys.stderr)
 
 
 def wait_for(rid, total):
