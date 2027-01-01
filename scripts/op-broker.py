@@ -41,6 +41,7 @@ import select
 import shutil
 import socket
 import socketserver
+import stat
 import subprocess
 import sys
 import threading
@@ -59,6 +60,7 @@ LOG = STATE / "op-broker.log"
 PING = float(ENV.get("OP_BROKER_PING", "600"))  # op sessions die after 30 idle minutes
 EXPIRY = float(ENV.get("OP_BROKER_EXPIRY", str(3 * 86400)))
 WAIT = float(ENV.get("OP_BROKER_WAIT", "300"))
+STDIN_WAIT = float(ENV.get("OP_BROKER_STDIN_WAIT", "60"))  # for the first byte of expected input
 PENDING_EXIT = 75
 PROOF_TRIES = 5  # wrong approval passwords before the window closes
 OWNER = ENV.get("OP_BROKER_OWNER") or "the owner"  # who unlocks and approves, as messages name them
@@ -404,6 +406,27 @@ def ask(req, timeout=None):
         return json.loads(f.readline())
 
 
+def piped_input(args):
+    """What the caller pipes to op. An agent shell's own stdin can stay open and silent for good, so
+    a wait always ends; a caller that clearly pipes something is refused then, never run without it."""
+    command = command_args(args)
+    named = "-" in args or (command[:1] == ["inject"]
+                            and not any(a.startswith(("-i", "--in-file", "-h", "--help")) for a in command))
+    if sys.stdin.isatty() or (is_read(args) and not named):
+        return b""
+    template = command[:2] in (["item", "create"], ["item", "edit"])
+    # a shell pipeline is a FIFO; an agent shell's idle stdin is a socket
+    expected = named or (template and stat.S_ISFIFO(os.fstat(0).st_mode))
+    if select.select([sys.stdin], [], [], STDIN_WAIT if expected else 0.5)[0]:
+        return sys.stdin.buffer.read()
+    if expected:
+        raise SystemExit(f"op-broker: nothing arrived on stdin within {STDIN_WAIT:g}s, so nothing was done. "
+                         "Pipe the finished input, or add </dev/null if there is none.")
+    if template:
+        print("op-broker: continuing without piped input (none arrived)", file=sys.stderr)
+    return b""
+
+
 def parse_run(args):
     """`op run` options before `--`: env files and op:// variables become refs, resolved remotely."""
     split = args.index("--") if "--" in args else len(args)
@@ -510,8 +533,8 @@ def main(argv):
         req = {"op": "call", "args": args, "cwd": os.getcwd(), "run": None, "stdin": ""}
         if command_args(args)[:1] == ["run"]:
             req["run"] = parse_run(args)
-        elif not is_read(args) and not sys.stdin.isatty() and select.select([sys.stdin], [], [], 0.5)[0]:
-            req["stdin"] = b64(sys.stdin.buffer.read())
+        else:
+            req["stdin"] = b64(piped_input(args))
         reply = ask(req)
         notify(reply)
         if "pending" in reply:

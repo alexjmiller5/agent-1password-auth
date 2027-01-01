@@ -7,6 +7,8 @@ import base64
 import json
 import os
 import importlib.util
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -17,7 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BROKER = ROOT / "scripts/op-broker.py"
 
-FAKE_OP = r"""#!/usr/bin/env python3
+FAKE_OP = "#!" + sys.executable + r""" -B
 import os, sys
 from pathlib import Path
 state = Path(os.environ["FAKE_STATE"])
@@ -50,7 +52,9 @@ elif sys.argv[1:3] == ["item", "edit"]:
     time.sleep(0.4)
     with open(state / "order", "a") as f:
         f.write("end\n")
-    print("ok")
+    print("stdin=" + sys.stdin.read())
+elif sys.argv[1:2] == ["inject"]:
+    print("stdin=" + sys.stdin.read())
 else:
     print("ok " + " ".join(sys.argv[1:]))
 """
@@ -78,13 +82,22 @@ class BrokerTests(unittest.TestCase):
             "OP_BROKER_WAIT": "1", "OP_BROKER_NOTIFY": f"cat > {self.root}/notified",
             "OP_SERVICE_ACCOUNT_TOKEN": "agent-sa", "OP_BROKER_SIGNIN_EXP": str(exp),
         }
-        self.server = subprocess.Popen([sys.executable, BROKER, "serve"], env=self.env)
-        self.addCleanup(lambda: (self.server.kill(), self.server.wait()))
+        self.serve()
         sock = self.root / "state/op-broker/broker.sock"
         for _ in range(100):
             if sock.exists():
                 break
             time.sleep(0.05)
+
+    def serve(self):
+        self.server = subprocess.Popen([sys.executable, BROKER, "serve"], env=self.env, start_new_session=True)
+        self.addCleanup(self.stop)
+
+    def stop(self):
+        """Kill the whole group: an op call still running would write into the folder being removed."""
+        if self.server.poll() is None:
+            os.killpg(self.server.pid, signal.SIGKILL)
+            self.server.wait()
 
     def cli(self, *args, stdin="", cwd=None, extra=None):
         return subprocess.run([sys.executable, BROKER, *args], env={**self.env, **(extra or {})},
@@ -172,6 +185,64 @@ class BrokerTests(unittest.TestCase):
         r = self.cli("wait", rid)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("stdin=", r.stdout)
+
+    def piped(self, *args, sends=None, after=0.0, sock=False, wait="1.5"):
+        """Run `call` with stdin held open: `sends` arrives `after` seconds in, or never."""
+        if sock:
+            ours, theirs = socket.socketpair()
+            write, done = ours.sendall, ours.close
+        else:
+            theirs, ours = os.pipe()
+            write, done = (lambda d: os.write(ours, d)), (lambda: os.close(ours))
+        p = subprocess.Popen([sys.executable, BROKER, "call", "--", *args], stdin=theirs,
+                             env={**self.env, "OP_BROKER_STDIN_WAIT": wait}, text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        theirs.close() if sock else os.close(theirs)
+        try:
+            if sends is not None:
+                time.sleep(after)
+                write(sends)
+                done()
+            out, err = p.communicate(timeout=15)
+        finally:
+            p.kill()
+            if sends is None:
+                done()
+        return p.returncode, out, err
+
+    def test_input_from_a_slow_producer_reaches_the_write(self):
+        self.unlock()
+        for sock, args in ((False, ("item", "edit", "x", "--tags", "t")), (True, ("item", "create", "-"))):
+            code, _, err = self.piped(*args, sends=b'{"a":1}', after=1.5, sock=sock, wait="10")
+            self.assertEqual(code, 75, err)
+            [rid] = self.pending_ids()
+            self.cli("approve", "--yes", rid, stdin="right\n")
+            self.assertIn('stdin={"a":1}', self.cli("wait", rid).stdout)
+
+    def test_a_silent_open_pipe_refuses_the_edit_instead_of_dropping_its_input(self):
+        self.unlock()
+        for sock, args in ((False, ("item", "edit", "x", "--tags", "t")), (True, ("item", "create", "-"))):
+            code, _, err = self.piped(*args, sock=sock)
+            self.assertEqual(code, 1, err)
+            self.assertIn("/dev/null", err)
+        self.assertEqual(self.pending_ids(), [])
+
+    def test_an_idle_agent_shell_socket_or_a_command_without_input_still_queues(self):
+        self.unlock()
+        code, _, err = self.piped("item", "edit", "x", "--tags", "t", sock=True, wait="30")
+        self.assertEqual(code, 75, err)
+        self.assertIn("without piped input", err)
+        code, _, err = self.piped("item", "delete", "x", wait="30")
+        self.assertEqual(code, 75, err)
+        self.assertEqual(len(self.pending_ids()), 2)
+
+    def test_inject_gets_its_piped_template(self):
+        self.unlock()
+        code, out, err = self.piped("inject", sends=b"tmpl", after=0.8, wait="10")
+        self.assertEqual((code, out), (0, "stdin=tmpl\n"), err)
+        for flags in (("-i", "f"), ("--help",)):
+            code, out, err = self.piped("inject", *flags, wait="30")
+            self.assertEqual((code, out), (0, "stdin=\n"), err)
 
     def test_interactive_enter_approves_the_whole_listed_batch(self):
         self.unlock()
@@ -285,9 +356,9 @@ class BrokerTests(unittest.TestCase):
 
     def test_a_pinned_approver_key_overrides_the_one_sent_at_signin(self):
         pinned, pub = self.keypair()
-        self.server.kill(); self.server.wait()
+        self.stop()
         self.env["OP_BROKER_APPROVER"] = pub
-        self.server = subprocess.Popen([sys.executable, BROKER, "serve"], env=self.env)
+        self.serve()
         time.sleep(0.5)
         planted = self.keyed_unlock()  # a non-biometric key planted on the approving Mac
         self.cli("call", "--", "item", "delete", "x")
@@ -349,8 +420,7 @@ class BrokerTests(unittest.TestCase):
         r = self.cli("call", "--", "item", "delete", "x", extra={"OP_BROKER_OWNER": "Sam"})
         self.assertIn("waiting for Sam's approval", r.stderr)
         self.assertIn("the owner's approval", self.cli("call", "--", "item", "delete", "y").stderr)
-        self.server.kill()
-        self.server.wait()
+        self.stop()
         r = self.cli("status", extra={"OP_BROKER_LABEL": "org.example.broker"})
         self.assertIn("gui/$UID/org.example.broker", r.stderr)
         self.assertIn("gui/$UID/org.nix-community.op-broker", self.cli("status").stderr)

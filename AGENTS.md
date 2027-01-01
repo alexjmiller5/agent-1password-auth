@@ -16,6 +16,10 @@ Home-manager modules and scripts for agent 1Password auth. See README.md.
   Touch ID; the signature covers each request's id, nonce, request hash and
   summary (`Broker.message`, printed by `op-approve --show`, which the popup
   displays and signs), so a doctored popup cannot approve something else. Denying needs none. Five bad proofs close the window.
+- `op-broker call` waits up to 60 s (`OP_BROKER_STDIN_WAIT`) for the first
+  byte of piped input, then refuses: a write never runs with its input
+  missing. A flags-only `item create` or `item edit` from an idle agent shell
+  (stdin a silent socket, not a pipe) still goes ahead, and says so.
 - No vault IDs, item IDs, hostnames or people in this repo; consumers set
   them through options.
 - `just test` runs everything; `just check` adds `nix flake check`.
