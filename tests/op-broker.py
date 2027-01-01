@@ -58,7 +58,7 @@ else:
 
 class BrokerTests(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir="/tmp")  # short path: AF_UNIX limit
+        tmp = tempfile.TemporaryDirectory(dir="/tmp", ignore_cleanup_errors=True)  # short path: AF_UNIX limit
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         (self.root / "home/.config/op").mkdir(parents=True)
@@ -381,7 +381,7 @@ class DeadlineWithoutKeepaliveTests(unittest.TestCase):
     """Every request path ends an expired window itself; no keepalive thread runs here."""
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir="/tmp")
+        tmp = tempfile.TemporaryDirectory(dir="/tmp", ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         spec = importlib.util.spec_from_file_location("op_broker", BROKER)
